@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-11-03
 
 - Serve `Range` and `HEAD` requests on cache misses while the blob downloads, so browser media playback no longer waits for the whole transfer (first range on a 20MB blob: 8.1s → 57ms).
 - Fetch ranges more than `RANGE_PROXY_GAP` (default `4MB`) ahead of a download directly from the upstream, so seeking during a first play is fast.
