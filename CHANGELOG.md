@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Serve `Range` and `HEAD` requests on cache misses while the blob downloads, so browser media playback no longer waits for the whole transfer (first range on a 20MB blob: 8.1s → 57ms).
+- Fetch ranges more than `RANGE_PROXY_GAP` (default `4MB`) ahead of a download directly from the upstream, so seeking during a first play is fast.
+- Keep downloads running after the client disconnects, so seeking doesn't abort the cache fill. Removes `STREAM_CHUNK_CREDITS`.
+- Follow RFC 9110 for ranges: suffix ranges, clamping, `416` with `Content-Range`, `If-Range`, and `If-None-Match` before `Range`.
+- Expose `Content-Range` and `Accept-Ranges` to cross-origin scripts.
+- Use the stored `Content-Type` for `/<sha256>` URLs without an extension.
+
 ## 0.8.1 - 2026-09-28
 
 - Fix every request with an `as=` author hint waiting the full `USER_SERVER_LIST_TIMEOUT` (20s) when that author has no kind:10063 server list. The lookup waited for an event that never arrived, and no download timeout covered it because it runs before the download worker starts, so a miss was logged as `verify miss 211ms` but `download not found 20257ms`. The lookup now ends once every lookup relay has answered (or failed), and `USER_SERVER_LIST_TIMEOUT` is only a ceiling for unresponsive relays, with its default lowered to `5000`.

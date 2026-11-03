@@ -1,44 +1,36 @@
+import type { LiveDownload } from "./live-download";
+
 export interface DownloadJob {
   type: "download";
   jobId: string;
   sha256: string;
   extension?: string;
   servers: string[];
-  /**
-   * Whether the requester can consume the blob as a stream. The worker still
-   * decides whether streaming actually applies (see STREAM_THROUGH_MIN_SIZE).
-   */
-  stream?: boolean;
-}
-
-/** One credit: the response stream is ready for another chunk. */
-export interface DownloadPullMessage {
-  type: "download:pull";
-  jobId: string;
-}
-
-/** The client went away; tear the upstream transfer down. */
-export interface DownloadCancelMessage {
-  type: "download:cancel";
-  jobId: string;
 }
 
 /**
  * Posted the moment the worker commits to streaming a transfer, so the main
- * thread can answer the client before a single byte has been verified.
+ * thread can start answering requests from the temp file before a single byte
+ * has been verified. From here on the worker reports disk progress.
  */
 export interface DownloadHeadersMessage {
   type: "download:headers";
   jobId: string;
   sha256: string;
+  tempPath: string;
+  finalPath: string;
+  /** Bytes already flushed to `tempPath`. */
+  written: number;
   size?: number;
   contentType?: string;
+  sourceUrl?: string;
 }
 
-export interface DownloadChunkMessage {
-  type: "download:chunk";
+/** More of a streamed transfer has been flushed to its temp file. */
+export interface DownloadProgressMessage {
+  type: "download:progress";
   jobId: string;
-  buffer: ArrayBuffer;
+  written: number;
 }
 
 export interface DownloadCompleteMessage {
@@ -66,14 +58,11 @@ export interface DownloadErrorMessage {
   error: string;
 }
 
-export type WorkerRequestMessage =
-  | DownloadJob
-  | DownloadPullMessage
-  | DownloadCancelMessage;
+export type WorkerRequestMessage = DownloadJob;
 
 export type WorkerResponseMessage =
   | DownloadHeadersMessage
-  | DownloadChunkMessage
+  | DownloadProgressMessage
   | DownloadCompleteMessage
   | DownloadNotFoundMessage
   | DownloadErrorMessage;
@@ -89,18 +78,13 @@ export interface StreamCompletion {
 /**
  * How a download ended up being delivered.
  *
- * - `stream`: bytes are flowing now; the blob lands in the cache only if it
- *   verifies, which is known when `completion` settles.
+ * - `stream`: bytes are landing on disk now and can be read from `live` at any
+ *   offset as they arrive; the blob lands in the cache only if it verifies,
+ *   which is known when `live.done` settles.
  * - `cached`: downloaded, verified and written; serve it from disk.
  * - `notFound`: no upstream had it.
  */
 export type DownloadOutcome =
-  | {
-      kind: "stream";
-      contentType?: string;
-      size?: number;
-      body: ReadableStream<Uint8Array>;
-      completion: Promise<StreamCompletion>;
-    }
+  | { kind: "stream"; live: LiveDownload }
   | { kind: "cached"; size: number }
   | { kind: "notFound" };

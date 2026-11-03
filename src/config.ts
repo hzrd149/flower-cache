@@ -158,16 +158,15 @@ export const STREAM_THROUGH_MIN_SIZE: number = Bun.env.STREAM_THROUGH_MIN_SIZE
   : 2 * 1024 * 1024; // 2MB
 
 /**
- * How many chunks a download worker may push to the main thread before waiting
- * for the response stream to ask for more. Bounds the bytes held in memory for
- * a client that reads slower than the upstream sends.
+ * How far (bytes) a range request may start beyond what an in-flight download
+ * has written before the range is fetched straight from the upstream instead of
+ * waiting for the download to reach it. Lets a player seek ahead (or read an MP4
+ * index stored at the end of the file) during the first play of a blob. The
+ * response switches back to the local copy once the download catches up.
  */
-export const STREAM_CHUNK_CREDITS = Math.max(
-  1,
-  Bun.env.STREAM_CHUNK_CREDITS
-    ? parseInt(Bun.env.STREAM_CHUNK_CREDITS, 10) || 8
-    : 8,
-);
+export const RANGE_PROXY_GAP: number = Bun.env.RANGE_PROXY_GAP
+  ? (parseSize(Bun.env.RANGE_PROXY_GAP) ?? 4 * 1024 * 1024)
+  : 4 * 1024 * 1024; // 4MB
 
 /** Maximum redirect following depth */
 export const MAX_REDIRECTS = Bun.env.MAX_REDIRECTS

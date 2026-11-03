@@ -12,6 +12,15 @@ export const CORS_HEADERS = {
 } as const;
 
 /**
+ * Response headers browser scripts may read cross-origin. Content-Range and
+ * Accept-Ranges aren't CORS-safelisted, and fetch/MSE-based players (hls.js,
+ * dash.js, range-reading demuxers) need them to learn a blob's total length and
+ * whether they can seek.
+ */
+const EXPOSED_HEADERS =
+  "Content-Length, Content-Range, Accept-Ranges, ETag, X-Reason";
+
+/**
  * Get content type from file extension
  */
 export function getContentType(extension?: string): string {
@@ -72,6 +81,10 @@ export function checkIfNoneMatch(request: Request, etag: string): boolean {
 
   // If-None-Match can contain multiple ETags separated by commas
   // Also handle weak ETags (W/"...") and quoted ETags
+  if (ifNoneMatch.trim() === "*") {
+    return true;
+  }
+
   const etags = ifNoneMatch.split(",").map((e) => e.trim().replace(/^W\//, ""));
   const normalizedETag = etag.replace(/^W\//, "");
 
@@ -117,6 +130,7 @@ export function addCorsHeaders(response: Response): Response {
       "Access-Control-Allow-Origin",
       CORS_HEADERS["Access-Control-Allow-Origin"],
     );
+    response.headers.set("Access-Control-Expose-Headers", EXPOSED_HEADERS);
     return response;
   } catch {
     // Guarded headers (e.g. a response handed straight back from fetch) can't
@@ -126,6 +140,7 @@ export function addCorsHeaders(response: Response): Response {
       "Access-Control-Allow-Origin",
       CORS_HEADERS["Access-Control-Allow-Origin"],
     );
+    headers.set("Access-Control-Expose-Headers", EXPOSED_HEADERS);
 
     return new Response(response.body, {
       status: response.status,

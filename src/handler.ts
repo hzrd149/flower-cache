@@ -1,5 +1,6 @@
 // Main request handler for blob requests
 
+import type { BunFile } from "bun";
 import type { ParsedRequest } from "./types";
 import { ensureCacheDir, checkCache } from "./cache";
 import {
@@ -8,7 +9,7 @@ import {
   logDownload,
   warnDownload,
 } from "./download-log";
-import { getOrCreateDownload, type FollowerResult } from "./request-queue";
+import { getOrCreateDownload } from "./request-queue";
 import {
   getDownloadWorkerPool,
   DownloadJobTimeoutError,
@@ -18,6 +19,8 @@ import {
 import { isKnownMissing, markMissing } from "./negative-cache";
 import { resolveCandidateServers } from "./servers";
 import type { DownloadOutcome } from "./worker-protocol";
+import type { LiveDownload } from "./live-download";
+import { parseRangeHeader, resolveRequestRange, ifRangeAllows } from "./range";
 import {
   getContentType,
   addCorsHeaders,
@@ -27,6 +30,9 @@ import {
   createNotModifiedResponse,
   getCacheControlHeaders,
 } from "./response";
+
+/** Live ranges up to this size are buffered so they carry a Content-Length. */
+const BUFFERED_RANGE_LIMIT = 64 * 1024;
 
 /**
  * Handle GET and HEAD requests for blobs
@@ -38,13 +44,11 @@ export async function handleBlobRequest(
 ): Promise<Response> {
   const { sha256, extension, authorPubkeys, serverHints } = parsed;
   const startedAt = performance.now();
-  const isHead = req.method === "HEAD";
-  const rangeHeader = req.headers.get("Range");
   const etag = generateETag(sha256);
 
-  // Check If-None-Match header for conditional requests
-  // Skip this check for range requests as they need partial content
-  if (!rangeHeader && checkIfNoneMatch(req, etag)) {
+  // If-None-Match is evaluated before Range (RFC 9110 §13.2.2): a client that
+  // already holds this immutable blob — or part of it — is told so either way.
+  if (checkIfNoneMatch(req, etag)) {
     return createNotModifiedResponse(etag);
   }
 
@@ -54,14 +58,7 @@ export async function handleBlobRequest(
   // Check cache first
   const cachedFile = await checkCache(sha256);
   if (cachedFile) {
-    return handleCachedFile(
-      req,
-      cachedFile,
-      extension,
-      isHead,
-      rangeHeader,
-      etag,
-    );
+    return serveCachedFile(req, cachedFile, extension, etag);
   }
 
   // If we recently confirmed this blob is missing everywhere, answer 404
@@ -76,25 +73,19 @@ export async function handleBlobRequest(
     return createErrorResponse(404, "Blob not found");
   }
 
-  // Not in cache, try to fetch from upstream servers using request deduplication.
-  // A plain full-body GET can be answered while the blob is still arriving; a
-  // HEAD has no body to stream, and a Range request wants bytes from an offset
-  // rather than a transfer from zero, so both keep the download-then-serve path.
-  const wantsStream = !isHead && !rangeHeader;
-
-  let ticket;
+  // Not in cache: start the download, or join the one already running. Every
+  // request kind — full GET, Range, HEAD — shares it, and a large blob can be
+  // answered from its temp file while it is still arriving.
+  let outcome: DownloadOutcome;
   try {
-    ticket = await getOrCreateDownload(sha256, async () => {
+    outcome = await getOrCreateDownload(sha256, async () => {
       const servers = await resolveCandidateServers(authorPubkeys, serverHints);
 
       if (servers.length === 0) {
         return { kind: "notFound" } as DownloadOutcome;
       }
 
-      const workerPool = getDownloadWorkerPool();
-      return workerPool.download(sha256, servers, extension, {
-        stream: wantsStream,
-      });
+      return getDownloadWorkerPool().download(sha256, servers, extension);
     });
   } catch (error) {
     if (
@@ -126,35 +117,81 @@ export async function handleBlobRequest(
     throw error;
   }
 
-  // The blob is arriving now — answer with it rather than waiting for the last
-  // byte, the hash check and a re-read from disk.
-  if (ticket.role === "leader" && ticket.outcome.kind === "stream") {
-    return createStreamedResponse(
-      sha256,
-      ticket.outcome,
-      extension,
-      etag,
-      startedAt,
-    );
-  }
-
-  const result: FollowerResult =
-    ticket.role === "follower"
-      ? ticket.result
-      : ticket.outcome.kind === "cached"
-        ? "cached"
-        : "notFound";
-
-  if (result === "notFound") {
+  if (outcome.kind === "notFound") {
     markMissing(sha256);
     logDownload(sha256, `download not found ${formatDurationMs(startedAt)}`);
     return createErrorResponse(404, "Blob not found");
   }
 
-  // Another request's transfer broke part-way (its client hung up, its worker
-  // was lost). Nothing was learned about the blob, so don't cache a verdict —
-  // just tell this caller to come back.
-  if (result === "failed") {
+  if (outcome.kind === "stream") {
+    const response = await serveLiveDownload(
+      req,
+      outcome.live,
+      extension,
+      etag,
+      startedAt,
+    );
+    if (response) {
+      return response;
+    }
+    // The transfer has finished and verified; serve it from the cache.
+  }
+
+  const downloadedFile = await checkCache(sha256);
+  if (!downloadedFile) {
+    errorDownload(
+      sha256,
+      `download missing from cache ${formatDurationMs(startedAt)}`,
+    );
+    return createErrorResponse(500, "Downloaded blob was not written to cache");
+  }
+
+  const response = await serveCachedFile(req, downloadedFile, extension, etag);
+  logDownload(
+    sha256,
+    `download served ${response.status} ${formatDurationMs(startedAt)}`,
+  );
+  return response;
+}
+
+/**
+ * Answer from a download that is still being written. The hash is only known
+ * once the last byte lands, so these bytes are served unverified; the cache
+ * itself stays trustworthy because the worker only commits a blob to disk when
+ * it hashes correctly.
+ *
+ * Returns null when the download has already finished and verified, so the
+ * caller serves the cached file instead.
+ */
+async function serveLiveDownload(
+  req: Request,
+  live: LiveDownload,
+  extension: string | undefined,
+  etag: string,
+  startedAt: number,
+): Promise<Response | null> {
+  const isHead = req.method === "HEAD";
+  const sha256 = live.sha256;
+
+  // Without a declared length there is nothing to put in Content-Range or
+  // Content-Length, so only a plain GET can be answered before the transfer
+  // ends. Everything else waits for it and is served from the cache.
+  const needsSize =
+    isHead ||
+    (parseRangeHeader(req.headers.get("Range")) !== null &&
+      ifRangeAllows(req, etag));
+  if (live.size === undefined && needsSize) {
+    await live.done;
+  }
+
+  if (live.state === "complete" && live.verified) {
+    return null;
+  }
+
+  if (live.state === "failed") {
+    // The transfer broke part-way (worker lost, upstream stalled). Nothing
+    // was learned about the blob, so don't cache a verdict — just tell this
+    // caller to come back.
     logDownload(
       sha256,
       `download interrupted upstream ${formatDurationMs(startedAt)}`,
@@ -167,10 +204,10 @@ export async function handleBlobRequest(
     );
   }
 
-  // Another request streamed this blob out and the bytes turned out not to hash
-  // to the id we asked for, so nothing was cached. Don't poison the negative
-  // cache — the blob exists upstream, it just can't be trusted.
-  if (result === "unverified") {
+  if (!live.readable) {
+    // Streamed out to earlier requests, but the bytes didn't hash to the id
+    // we asked for, so nothing was cached. Don't poison the negative cache —
+    // the blob exists upstream, it just can't be trusted.
     warnDownload(
       sha256,
       `download unverified upstream ${formatDurationMs(startedAt)}`,
@@ -178,160 +215,122 @@ export async function handleBlobRequest(
     return createErrorResponse(502, "Upstream blob failed verification");
   }
 
-  const downloadedFile = await checkCache(sha256);
-  if (!downloadedFile) {
-    errorDownload(
-      sha256,
-      `download missing from cache ${formatDurationMs(startedAt)}`,
+  const contentType = extension
+    ? getContentType(extension)
+    : live.contentType || getContentType(undefined);
+
+  if (live.size === undefined) {
+    // Plain GET of a body of unknown length: stream it as it arrives.
+    return addCorsHeaders(
+      new Response(live.createBody(0), {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          ETag: etag,
+          ...getCacheControlHeaders(),
+        },
+      }),
     );
-    return createErrorResponse(500, "Downloaded blob was not written to cache");
   }
 
-  const response = await handleCachedFile(
-    req,
-    downloadedFile,
-    extension,
-    isHead,
-    rangeHeader,
+  return buildBlobResponse(req, {
+    size: live.size,
+    contentType,
     etag,
-  );
-  logDownload(
-    sha256,
-    `download served ${response.status} ${formatDurationMs(startedAt)}`,
-  );
-  return response;
-}
-
-/**
- * Build a response whose body is the upstream transfer still in flight. The
- * hash is only known once the last byte lands, so these bytes are served
- * unverified; the cache itself stays trustworthy because the worker only
- * commits a blob to disk when it hashes correctly.
- */
-function createStreamedResponse(
-  sha256: string,
-  outcome: Extract<DownloadOutcome, { kind: "stream" }>,
-  extension: string | undefined,
-  etag: string,
-  startedAt: number,
-): Response {
-  const headers = new Headers({
-    "Content-Type": outcome.contentType || getContentType(extension),
-    "Accept-Ranges": "bytes",
-    ETag: etag,
-    ...getCacheControlHeaders(),
+    body: async (start, end) => {
+      const body = live.createBody(start, end);
+      // Bun sends a streamed body chunked and drops our Content-Length, which
+      // is valid alongside Content-Range but trips up strict clients on the
+      // tiny probes players open with (Safari's `bytes=0-1`). Those are cheap
+      // to buffer, so they go out with an exact length.
+      if (end - start + 1 <= BUFFERED_RANGE_LIMIT) {
+        return new Uint8Array(await new Response(body).arrayBuffer());
+      }
+      return body;
+    },
   });
-
-  // Bun currently drops Content-Length on a ReadableStream body and sends the
-  // response chunked, so this is intent rather than effect today. Kept because
-  // the length is genuinely known and costs nothing to declare.
-  if (outcome.size !== undefined) {
-    headers.set("Content-Length", outcome.size.toString());
-  }
-
-  void outcome.completion.then((completion) => {
-    if (completion.verified) {
-      logDownload(
-        sha256,
-        `download streamed ${completion.size} bytes ${formatDurationMs(startedAt)}`,
-      );
-    } else {
-      warnDownload(
-        sha256,
-        `download streamed unverified (${completion.error ?? "hash mismatch"}) ${formatDurationMs(startedAt)}`,
-      );
-    }
-  });
-
-  return addCorsHeaders(new Response(outcome.body, { status: 200, headers }));
 }
 
 /**
  * Handle requests for cached files
  */
-async function handleCachedFile(
+async function serveCachedFile(
   req: Request,
-  cachedFile: import("bun").BunFile,
+  cachedFile: BunFile,
   extension: string | undefined,
-  isHead: boolean,
-  rangeHeader: string | null,
   etag: string,
 ): Promise<Response> {
-  // Check If-None-Match for conditional requests (skip for range requests)
-  if (!rangeHeader && checkIfNoneMatch(req, etag)) {
-    return createNotModifiedResponse(etag);
+  const { size } = await cachedFile.stat();
+
+  // Prefer the type the URL asked for; without an extension fall back to the
+  // one the blob was stored under, so `/<sha256>` still plays as video/mp4.
+  const contentType = extension
+    ? getContentType(extension)
+    : cachedFile.type || getContentType(undefined);
+
+  return buildBlobResponse(req, {
+    size,
+    contentType,
+    etag,
+    body: (start, end) =>
+      start === 0 && end === size - 1
+        ? cachedFile
+        : cachedFile.slice(start, end + 1),
+  });
+}
+
+/**
+ * Build a GET/HEAD response for a blob of known size, honouring Range.
+ *
+ * HEAD ignores Range (RFC 9110 defines range handling for GET only) and
+ * reports the full length, which is what players use to size a seek bar.
+ */
+async function buildBlobResponse(
+  req: Request,
+  blob: {
+    size: number;
+    contentType: string;
+    etag: string;
+    /** Bytes `start..end`, both inclusive. */
+    body: (start: number, end: number) => BodyInit | Promise<BodyInit>;
+  },
+): Promise<Response> {
+  const { size, contentType, etag } = blob;
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    ETag: etag,
+    ...getCacheControlHeaders(),
+  });
+
+  if (req.method === "HEAD") {
+    headers.set("Content-Length", size.toString());
+    return addCorsHeaders(new Response(null, { status: 200, headers }));
   }
 
-  const stats = await cachedFile.stat();
-  const contentType = getContentType(extension);
+  const resolution = resolveRequestRange(req, size, etag);
 
-  let response: Response;
-
-  if (isHead) {
-    // HEAD request - return headers only
-    response = new Response(null, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Content-Length": stats.size.toString(),
-        "Accept-Ranges": "bytes",
-        ETag: etag,
-        ...getCacheControlHeaders(),
-      },
-    });
-  } else if (rangeHeader) {
-    // Range request on cached file
-    const rangeMatch = rangeHeader.match(/bytes=(\d+)-(\d*)/);
-    if (rangeMatch) {
-      const start = parseInt(rangeMatch[1]!, 10);
-      const end = rangeMatch[2] ? parseInt(rangeMatch[2]!, 10) : stats.size - 1;
-
-      // Validate range
-      if (
-        start < 0 ||
-        start >= stats.size ||
-        end >= stats.size ||
-        start > end
-      ) {
-        return createErrorResponse(416, "Range not satisfiable");
-      }
-
-      const contentLength = end - start + 1;
-      const slicedBlob = cachedFile.slice(start, end + 1);
-
-      response = new Response(slicedBlob, {
-        status: 206,
-        headers: {
-          "Content-Type": contentType,
-          "Content-Length": contentLength.toString(),
-          "Content-Range": `bytes ${start}-${end}/${stats.size}`,
-          "Accept-Ranges": "bytes",
-          ETag: etag,
-          ...getCacheControlHeaders(),
-        },
-      });
-    } else {
-      // Invalid range header, return full file
-      response = new Response(cachedFile);
-      response.headers.set("Content-Type", contentType);
-      response.headers.set("Content-Length", stats.size.toString());
-      response.headers.set("Accept-Ranges", "bytes");
-      response.headers.set("ETag", etag);
-      Object.entries(getCacheControlHeaders()).forEach(([key, value]) => {
-        response.headers.set(key, value);
-      });
-    }
-  } else {
-    // Full file request
-    response = new Response(cachedFile);
-    response.headers.set("Content-Type", contentType);
-    response.headers.set("Content-Length", stats.size.toString());
+  if (resolution.kind === "unsatisfiable") {
+    const response = createErrorResponse(416, "Range not satisfiable");
+    response.headers.set("Content-Range", `bytes */${size}`);
     response.headers.set("Accept-Ranges", "bytes");
-    response.headers.set("ETag", etag);
-    Object.entries(getCacheControlHeaders()).forEach(([key, value]) => {
-      response.headers.set(key, value);
-    });
+    return response;
   }
 
-  return addCorsHeaders(response);
+  if (resolution.kind === "range") {
+    const { start, end } = resolution.range;
+    headers.set("Content-Length", (end - start + 1).toString());
+    headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+    return addCorsHeaders(
+      new Response(await blob.body(start, end), { status: 206, headers }),
+    );
+  }
+
+  headers.set("Content-Length", size.toString());
+  return addCorsHeaders(
+    new Response(size === 0 ? null : await blob.body(0, size - 1), {
+      status: 200,
+      headers,
+    }),
+  );
 }

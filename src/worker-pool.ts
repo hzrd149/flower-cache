@@ -7,29 +7,13 @@ import {
   WORKER_RESPAWN_DELAY,
 } from "./config";
 import { errorDownload, warnDownload } from "./download-log";
+import { LiveDownload } from "./live-download";
 import type {
   DownloadHeadersMessage,
   DownloadJob,
   DownloadOutcome,
-  StreamCompletion,
   WorkerResponseMessage,
 } from "./worker-protocol";
-
-/** Main-thread end of a streamed transfer, live between headers and complete. */
-interface JobStream {
-  controller: ReadableStreamDefaultController<Uint8Array>;
-  /** Never rejects — a failed stream reports through the errored body instead. */
-  finish: (completion: StreamCompletion) => void;
-  /** The body is closed, errored or cancelled; nothing more may be enqueued. */
-  closed: boolean;
-  /**
-   * The completion promise has been answered. Tracked apart from `closed`
-   * because a client cancelling closes the body without ending the transfer,
-   * and whoever is waiting on completion (the dedup queue, for one) must still
-   * be told how it finished.
-   */
-  reported: boolean;
-}
 
 interface TrackedJob {
   job: DownloadJob;
@@ -44,7 +28,8 @@ interface TrackedJob {
   settled: boolean;
   /** The job reached a terminal state; timers cleared, worker recycled. */
   finished: boolean;
-  stream?: JobStream;
+  /** Set once the worker starts streaming; live until the job finishes. */
+  live?: LiveDownload;
 }
 
 /** Thrown when the download queue is at capacity and can't accept more work. */
@@ -97,7 +82,6 @@ export class DownloadWorkerPool {
     sha256: string,
     servers: string[],
     extension?: string,
-    options: { stream?: boolean } = {},
   ): Promise<DownloadOutcome> {
     if (this.isTerminating) {
       throw new Error("Download worker pool is shutting down");
@@ -116,7 +100,6 @@ export class DownloadWorkerPool {
         sha256,
         extension,
         servers,
-        stream: options.stream,
       };
 
       const tracked: TrackedJob = {
@@ -204,11 +187,7 @@ export class DownloadWorkerPool {
 
     // Backstop: nothing may leave a streamed job's completion unanswered — the
     // dedup queue holds the hash in flight until it settles.
-    this.reportStream(tracked, {
-      size: 0,
-      verified: false,
-      error: "Download ended without a result",
-    });
+    tracked.live?.fail("Download ended without a result");
 
     this.pendingJobs.delete(tracked.job.jobId);
     this.recycleWorker(tracked.worker, tracked);
@@ -238,41 +217,9 @@ export class DownloadWorkerPool {
     }
   }
 
-  /** Error a live response body, so a client never sees a silent truncation. */
+  /** End a streamed transfer early, so readers never see a silent truncation. */
   private failStream(tracked: TrackedJob, error: Error): void {
-    const stream = tracked.stream;
-    if (!stream) {
-      return;
-    }
-
-    if (!stream.closed) {
-      stream.closed = true;
-      try {
-        stream.controller.error(error);
-      } catch {
-        // the body was already cancelled or closed
-      }
-    }
-
-    this.reportStream(tracked, {
-      size: 0,
-      verified: false,
-      error: error.message,
-    });
-  }
-
-  /** Answer a streamed transfer's completion promise exactly once. */
-  private reportStream(
-    tracked: TrackedJob,
-    completion: StreamCompletion,
-  ): void {
-    const stream = tracked.stream;
-    if (!stream || stream.reported) {
-      return;
-    }
-
-    stream.reported = true;
-    stream.finish(completion);
+    tracked.live?.fail(error.message);
   }
 
   private removeFromQueue(tracked: TrackedJob): boolean {
@@ -469,61 +416,31 @@ export class DownloadWorkerPool {
   }
 
   /**
-   * Open the client-facing body for a transfer the worker has just committed to
-   * streaming. The caller is answered here — long before the blob is verified —
-   * which is the entire point: time-to-first-byte stops being the length of the
-   * upstream transfer.
+   * The worker has committed to streaming: from here the blob can be read from
+   * its temp file while it downloads. The caller is answered now — long before
+   * the blob is verified — which is the entire point: time-to-first-byte stops
+   * being the length of the upstream transfer.
    */
   private beginStream(
     tracked: TrackedJob,
-    worker: Worker,
     message: DownloadHeadersMessage,
   ): void {
-    if (tracked.stream || tracked.finished) {
+    if (tracked.live || tracked.finished) {
       return;
     }
 
-    let finish!: (completion: StreamCompletion) => void;
-    const completion = new Promise<StreamCompletion>((resolve) => {
-      finish = resolve;
+    const live = new LiveDownload({
+      sha256: message.sha256,
+      tempPath: message.tempPath,
+      finalPath: message.finalPath,
+      size: message.size,
+      contentType: message.contentType,
+      sourceUrl: message.sourceUrl,
+      written: message.written,
     });
+    tracked.live = live;
 
-    const body = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        tracked.stream = { controller, finish, closed: false, reported: false };
-      },
-      // One credit per drain. The worker blocks once it runs out, so a client
-      // reading slower than the upstream sends can't inflate memory here.
-      pull: () => {
-        if (!tracked.finished) {
-          worker.postMessage({
-            type: "download:pull",
-            jobId: tracked.job.jobId,
-          });
-        }
-      },
-      cancel: () => {
-        if (tracked.stream) {
-          tracked.stream.closed = true;
-        }
-        if (!tracked.finished) {
-          worker.postMessage({
-            type: "download:cancel",
-            jobId: tracked.job.jobId,
-          });
-        }
-      },
-    });
-
-    this.settle(tracked, () =>
-      tracked.resolve({
-        kind: "stream",
-        contentType: message.contentType,
-        size: message.size,
-        body,
-        completion,
-      }),
-    );
+    this.settle(tracked, () => tracked.resolve({ kind: "stream", live }));
   }
 
   private async handleWorkerMessage(
@@ -535,20 +452,13 @@ export class DownloadWorkerPool {
     // Mid-transfer traffic keeps the job (and its worker) in flight.
     if (message.type === "download:headers") {
       if (tracked) {
-        this.beginStream(tracked, worker, message);
+        this.beginStream(tracked, message);
       }
       return;
     }
 
-    if (message.type === "download:chunk") {
-      const stream = tracked?.stream;
-      if (stream && !stream.closed) {
-        try {
-          stream.controller.enqueue(new Uint8Array(message.buffer));
-        } catch {
-          // the client cancelled between chunks; the worker is being told
-        }
-      }
+    if (message.type === "download:progress") {
+      tracked?.live?.progress(message.written);
       return;
     }
 
@@ -560,7 +470,7 @@ export class DownloadWorkerPool {
     }
 
     if (message.type === "download:complete") {
-      const stream = tracked.stream;
+      const live = tracked.live;
 
       // Nothing was written when the hash didn't match, so there is no entry to
       // touch — but the bytes did go out, which the caller learns from
@@ -570,19 +480,8 @@ export class DownloadWorkerPool {
         void pruneCacheIfNeeded();
       }
 
-      if (stream) {
-        if (!stream.closed) {
-          stream.closed = true;
-          try {
-            stream.controller.close();
-          } catch {
-            // already cancelled by the client
-          }
-        }
-        this.reportStream(tracked, {
-          size: message.size,
-          verified: message.verified,
-        });
+      if (live) {
+        live.complete(message.size, message.verified);
         this.finish(tracked);
         return;
       }
@@ -605,9 +504,9 @@ export class DownloadWorkerPool {
     }
 
     const error = new Error(message.error);
-    if (tracked.stream) {
-      // The caller already holds the body, so the failure has to travel through
-      // it rather than through the (already settled) outcome promise.
+    if (tracked.live) {
+      // The caller already holds the stream, so the failure has to travel
+      // through it rather than through the (already settled) outcome promise.
       warnDownload(message.sha256, `stream failed ${message.error}`);
       this.failStream(tracked, error);
       this.finish(tracked);

@@ -208,10 +208,17 @@ sent before it can be verified. The trade-off is drawn deliberately:
   themselves — as Blossom clients generally do — still catch it. Set `STREAM_THROUGH=false` to
   return to store-and-forward everywhere.
 
-Only plain full-body `GET` requests stream. `HEAD` has no body, and a `Range` request wants bytes
-from an offset rather than a transfer from zero, so both download first and are then served from the
-cache. Concurrent requests for the same uncached blob still share one upstream fetch: the first
-requester streams, the rest wait and are served from the cache.
+Once a transfer streams, every request for that blob is answered from its temporary file while it
+grows: full `GET`s, `Range` requests at any offset, and `HEAD` (which gets the full `Content-Length`
+straight away). Concurrent requests share one upstream fetch, and the download runs to completion
+even if the client that started it hangs up, so a media player that cancels a request to seek
+doesn't throw the cache fill away.
+
+A `Range` request that starts more than `RANGE_PROXY_GAP` (4MB by default) beyond what has been
+downloaded so far is fetched from the upstream directly with its own range request, so seeking ahead
+during a first play, or reading an MP4 index stored at the end of the file, doesn't wait for every
+byte in between. The response switches back to the local file as soon as the download catches up.
+If the upstream doesn't support ranges, the request waits for the download instead.
 
 ## Caching
 
@@ -237,11 +244,12 @@ The server implements comprehensive HTTP caching:
 
 - **ETag**: Every response includes an `ETag` header with the SHA-256 hash
 - **Cache-Control**: `public, max-age=31536000, immutable` (1 year, immutable since content-addressed)
-- **304 Not Modified**: Returns 304 when client sends matching `If-None-Match` header
+- **304 Not Modified**: Returns 304 when client sends matching `If-None-Match` header (also for range requests)
 
 ### Range Requests
 
-Supports HTTP range requests for efficient partial content delivery:
+Supports HTTP range requests (RFC 9110), so browser `<video>`/`<audio>` playback and seeking work on
+both cached blobs and cache misses that are still downloading (see [Stream-through](#stream-through)):
 
 ```bash
 # Request bytes 0-1023
@@ -249,7 +257,19 @@ curl -H "Range: bytes=0-1023" http://localhost:24242/<sha256>.mp4
 
 # Request from byte 1024 to end
 curl -H "Range: bytes=1024-" http://localhost:24242/<sha256>.mp4
+
+# Request the last 500 bytes
+curl -H "Range: bytes=-500" http://localhost:24242/<sha256>.mp4
 ```
+
+- A range that runs past the end is clamped to the blob size. One that starts past the end gets
+  `416` with `Content-Range: bytes */<size>`.
+- `If-Range` is honoured against the ETag. Multi-range and malformed headers are answered with the
+  full blob (`200`), which RFC 9110 allows.
+- `Content-Range`, `Accept-Ranges` and `Content-Length` are exposed to cross-origin scripts, so
+  fetch/MSE-based players can read them.
+- Without an extension in the URL, the `Content-Type` comes from the type the blob was stored
+  under, so `/<sha256>` still plays as `video/mp4`.
 
 ## Configuration
 
@@ -269,7 +289,7 @@ All configuration can be done via environment variables. You can also edit `src/
 | `DOWNLOAD_MAX_DURATION`      | Hard ceiling on a single blob transfer regardless of throughput                                                             | `1800000` (30m)                                     |
 | `STREAM_THROUGH`             | Serve a cache miss while it is still downloading instead of waiting for the whole transfer                                  | `true`                                              |
 | `STREAM_THROUGH_MIN_SIZE`    | Blob size (e.g. `2MB`) at or above which a miss is streamed; smaller blobs are verified before a byte is sent               | `2MB`                                               |
-| `STREAM_CHUNK_CREDITS`       | Chunks a download worker may push ahead of a slow client before waiting (bounds memory per streamed transfer)               | `8`                                                 |
+| `RANGE_PROXY_GAP`            | How far (e.g. `4MB`) a range may start beyond an in-flight download before it is fetched from the upstream directly         | `4MB`                                               |
 | `MAX_DOWNLOAD_QUEUE`         | Max downloads queued for a free worker before requests are rejected with `503` (spam/backpressure guard)                    | `100`                                               |
 | `DOWNLOAD_QUEUE_TIMEOUT`     | How long a download may wait for a free worker before the caller gets a `503`                                               | `30000` (30s)                                       |
 | `DOWNLOAD_JOB_TIMEOUT`       | Backstop covering queue wait plus execution; on expiry the caller gets a `504` and the worker is replaced                   | `DOWNLOAD_BUDGET + DOWNLOAD_MAX_DURATION + 30000`   |
