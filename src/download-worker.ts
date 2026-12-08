@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { blobWriter, encryptedStorage } from "./blob-storage";
 import {
   CACHE_DIR,
   DOWNLOAD_BUDGET,
@@ -94,7 +95,7 @@ async function writeValidatedBlobToCache(
   const tempPath = getTempCachePath(sha256);
   const finalPath = buildCachePath(sha256, extension);
   const hasher = new Bun.CryptoHasher("sha256");
-  const writer = Bun.file(tempPath).writer();
+  const writer = blobWriter(tempPath);
   const transferStartedAt = performance.now();
   let size = 0;
   let flushedAt = 0;
@@ -176,9 +177,8 @@ async function writeValidatedBlobToCache(
       }
     }
 
-    await writer.end();
-
     const digest = hasher.digest("hex").toLowerCase();
+    await writer.end(digest);
     if (digest !== sha256.toLowerCase()) {
       try {
         await Bun.file(tempPath).delete();
@@ -200,7 +200,7 @@ async function writeValidatedBlobToCache(
     return { size, verified: true, file: { tempPath, finalPath } };
   } catch (error) {
     try {
-      writer.end();
+      await writer.end();
     } catch {
       // ignore cleanup error
     }
@@ -232,7 +232,7 @@ function streamThresholdFor(
   job: DownloadJob,
   declaredSize: number | undefined,
 ): number | undefined {
-  if (!STREAM_THROUGH) {
+  if (!STREAM_THROUGH || encryptedStorage) {
     return undefined;
   }
 

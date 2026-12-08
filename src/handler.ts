@@ -1,6 +1,7 @@
 // Main request handler for blob requests
 
 import type { BunFile } from "bun";
+import { openBlob } from "./blob-storage";
 import type { ParsedRequest } from "./types";
 import { ensureCacheDir, checkCache } from "./cache";
 import {
@@ -58,7 +59,7 @@ export async function handleBlobRequest(
   // Check cache first
   const cachedFile = await checkCache(sha256);
   if (cachedFile) {
-    return serveCachedFile(req, cachedFile, extension, etag);
+    return serveCachedFile(req, cachedFile, extension, etag, sha256);
   }
 
   // If we recently confirmed this blob is missing everywhere, answer 404
@@ -146,7 +147,7 @@ export async function handleBlobRequest(
     return createErrorResponse(500, "Downloaded blob was not written to cache");
   }
 
-  const response = await serveCachedFile(req, downloadedFile, extension, etag);
+  const response = await serveCachedFile(req, downloadedFile, extension, etag, sha256);
   logDownload(
     sha256,
     `download served ${response.status} ${formatDurationMs(startedAt)}`,
@@ -259,8 +260,9 @@ async function serveCachedFile(
   cachedFile: BunFile,
   extension: string | undefined,
   etag: string,
+  sha256: string,
 ): Promise<Response> {
-  const { size } = await cachedFile.stat();
+  const blob = await openBlob(cachedFile, sha256);
 
   // Prefer the type the URL asked for; without an extension fall back to the
   // one the blob was stored under, so `/<sha256>` still plays as video/mp4.
@@ -269,13 +271,16 @@ async function serveCachedFile(
     : cachedFile.type || getContentType(undefined);
 
   return buildBlobResponse(req, {
-    size,
+    size: blob.size,
     contentType,
     etag,
-    body: (start, end) =>
-      start === 0 && end === size - 1
-        ? cachedFile
-        : cachedFile.slice(start, end + 1),
+    body: async (start, end) => {
+      const body = blob.body(start, end);
+      if (body instanceof ReadableStream && end - start + 1 <= BUFFERED_RANGE_LIMIT) {
+        return new Uint8Array(await new Response(body).arrayBuffer());
+      }
+      return body;
+    },
   });
 }
 

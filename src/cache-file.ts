@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { extension as getExtension } from "mime-types";
 import { CACHE_DIR } from "./config";
+import { openBlob } from "./blob-storage";
 
 export interface ParsedCacheFilename {
   sha256: string;
@@ -209,10 +210,12 @@ export function inferExtensionFromBytes(bytes: Uint8Array): string {
 
 export async function inferExtensionFromFile(
   filePath: string,
+  sha256: string,
 ): Promise<string> {
   try {
-    const slice = Bun.file(filePath).slice(0, 4096);
-    const buffer = await slice.arrayBuffer();
+    const blob = await openBlob(Bun.file(filePath), sha256);
+    if (!blob.size) return ".bin";
+    const buffer = await new Response(blob.body(0, Math.min(blob.size, 4096) - 1)).arrayBuffer();
     return inferExtensionFromBytes(new Uint8Array(buffer));
   } catch {
     return ".bin";

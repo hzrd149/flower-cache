@@ -29,6 +29,7 @@ import { CACHE_DIR, REQUEST_TIMEOUT } from "./config";
 import { resolveCandidateServers } from "./servers";
 import { fetchFromServer } from "./proxy";
 import { logDownload } from "./download-log";
+import { blobWriter, plaintextSize } from "./blob-storage";
 
 interface UploadOptions {
   expectedSha256?: string;
@@ -151,7 +152,7 @@ async function handleRemoteUrlUpload(
     const temp = await writeStreamToTempFile(response.response.body);
     const extension = contentType
       ? normalizeExtensionFromMimeType(getMimeTypeFromHeader(contentType))
-      : await inferExtensionFromFile(temp.tempPath);
+      : await inferExtensionFromFile(temp.tempPath, temp.computedHash);
     const mimeType = contentType
       ? getMimeTypeFromHeader(contentType)
       : getContentType(extension);
@@ -210,7 +211,7 @@ async function handleBlossomMirrorUpload(
   const temp = await writeStreamToTempFile(response.response.body);
   const extension = contentType
     ? normalizeExtensionFromMimeType(getMimeTypeFromHeader(contentType))
-    : await inferExtensionFromFile(temp.tempPath);
+    : await inferExtensionFromFile(temp.tempPath, temp.computedHash);
   const mimeType = contentType
     ? getMimeTypeFromHeader(contentType)
     : getContentType(extension);
@@ -236,8 +237,7 @@ async function writeStreamToTempFile(
 ): Promise<TempBlobResult> {
   const tempId = randomUUID();
   const tempPath = join(CACHE_DIR, `.upload-${tempId}`);
-  const tempFile = Bun.file(tempPath);
-  const writer = tempFile.writer();
+  const writer = blobWriter(tempPath);
   const hasher = new Bun.CryptoHasher("sha256");
   let size = 0;
   let flushedAt = 0;
@@ -258,15 +258,16 @@ async function writeStreamToTempFile(
       }
     }
 
-    writer.end();
+    const computedHash = hasher.digest("hex").toLowerCase();
+    await writer.end(computedHash);
     return {
       tempPath,
-      computedHash: hasher.digest("hex").toLowerCase(),
+      computedHash,
       size,
     };
   } catch (error) {
     try {
-      writer.end();
+      await writer.end();
     } catch {}
     await unlink(tempPath).catch(() => {});
     throw error;
@@ -347,7 +348,7 @@ async function createExistingBlobDescriptor(
 
   return createBlobDescriptor(
     sha256,
-    existingStats.size,
+    plaintextSize(existingStats.size),
     getContentType(existingEntry.extension),
     uploadedTimestamp,
     existingEntry.extension,

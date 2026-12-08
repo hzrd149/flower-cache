@@ -14,6 +14,7 @@ import {
   parseCacheFilename,
 } from "./cache-file";
 import { CACHE_DIR, MAX_CACHE_SIZE } from "./config";
+import { blobWriter, checkStorageKey, encryptedStorage, plaintextSize } from "./blob-storage";
 
 interface CacheMetadataRow {
   sha256: string;
@@ -67,6 +68,7 @@ export async function ensureCacheDir(): Promise<void> {
  */
 export async function initializeCache(): Promise<void> {
   await ensureCacheDir();
+  await checkStorageKey(CACHE_DIR);
 
   const dbPath = getMetadataDbPath();
   const dbExists = await Bun.file(dbPath).exists();
@@ -234,7 +236,7 @@ async function rebuildDatabase(): Promise<void> {
         stmt.run(
           parsed.sha256,
           stats.mtimeMs,
-          stats.size,
+          plaintextSize(stats.size),
           uploadedTimestamp,
           extension,
         );
@@ -363,7 +365,7 @@ export async function findCacheEntry(
     const stats = await Bun.file(diskEntry.filePath).stat();
     await persistCacheMetadata(
       normalizedSha,
-      stats.size,
+      plaintextSize(stats.size),
       row?.uploaded ?? Math.floor(stats.mtimeMs / 1000),
       diskEntry.extension,
       Date.now(),
@@ -397,7 +399,7 @@ async function migrateCacheFiles(): Promise<{
     let extension = parsed.extension;
 
     if (!extension) {
-      extension = await inferExtensionFromFile(sourcePath);
+      extension = await inferExtensionFromFile(sourcePath, parsed.sha256);
     }
 
     const targetFilename = buildCacheFilename(parsed.sha256, extension);
@@ -445,7 +447,7 @@ export async function updateAccessTime(
     }
 
     if (size === undefined) {
-      size = (await Bun.file(entry.filePath).stat()).size;
+      size = plaintextSize((await Bun.file(entry.filePath).stat()).size);
     }
 
     if (size === undefined) {
@@ -639,7 +641,25 @@ export async function writeCache(
   const cachePath = buildCachePath(normalizedSha, normalizedExtension);
   const tempPath = join(CACHE_DIR, `.write-${randomUUID()}`);
   try {
-    await Bun.write(tempPath, data);
+    if (encryptedStorage) {
+      const writer = blobWriter(tempPath);
+      try {
+        const blob = data instanceof Blob ? data : new Blob([data]);
+        const reader = blob.stream().getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          writer.write(value);
+          await writer.flush();
+        }
+        await writer.end(normalizedSha);
+      } catch (error) {
+        await writer.end();
+        throw error;
+      }
+    } else {
+      await Bun.write(tempPath, data);
+    }
     commitCacheFile(tempPath, cachePath);
   } catch (error) {
     await unlink(tempPath).catch(() => {});
@@ -651,7 +671,7 @@ export async function writeCache(
   const existing = await getMetadataRow(normalizedSha);
   await persistCacheMetadata(
     normalizedSha,
-    stats.size,
+    plaintextSize(stats.size),
     existing?.uploaded ?? Math.floor(Date.now() / 1000),
     normalizedExtension,
     Date.now(),

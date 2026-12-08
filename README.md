@@ -50,6 +50,29 @@ bun run index.ts
 
 The server will start on port 24242 (configurable via `PORT` environment variable).
 
+### Optional encrypted blob storage (Bun or Docker)
+
+Set `CACHE_ENCRYPTION_KEY` to the output of `openssl rand -hex 32` in the
+service environment or its private `.env` file. Generate it once, keep a backup
+outside the cache, and supply the same value on every restart. No filesystem
+setup or other encryption flag is required. Leave the variable **unset** for
+ordinary plaintext storage.
+
+Start with an empty `CACHE_DIR` (for Compose, the directory mounted at `/cache`).
+The server refuses to initialize encryption over a populated plaintext cache,
+and refuses an encrypted directory if its key is missing or incorrect. Keep the
+hidden `.flower-encryption-v1` marker with backups. To migrate or rotate keys,
+use a fresh cache and refetch or re-upload blobs through the API; copying files
+directly bypasses encryption. Existing plaintext copies are unaffected.
+
+Blob contents, including uploads and partial downloads, are written as
+authenticated AES-256-GCM chunks. Filenames, hashes, sizes, and SQLite metadata
+remain visible. Cache misses wait for download verification before serving;
+cached GET and Range responses decrypt only the requested chunks.
+
+Linux deployments can independently require a host-managed encrypted directory
+with `CACHE_ENCRYPTION=fscrypt`. That check requires `fscryptctl` in the runtime.
+
 ### Running with Docker
 
 #### Using Docker Compose (Recommended)
