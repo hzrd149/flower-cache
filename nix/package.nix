@@ -50,7 +50,7 @@ let
     # Fixup can embed host-specific Nix store paths in the fixed-output tree.
     dontFixup = true;
 
-    outputHash = "sha256-pej9NKjgnTmgM65DgstHK2R/SETyZ8ld0xoDeYJkXrw=";
+    outputHash = "sha256-r2+KEUms7A1c8u7CiETL7fl6ArBlT8TbYDkuFPB3kwg=";
     outputHashAlgo = "sha256";
     outputHashMode = "recursive";
   };
