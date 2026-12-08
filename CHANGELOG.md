@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0 - 2026-12-08
+
+- Set `CACHE_ENCRYPTION_KEY` to encrypt blob contents at rest with AES-256-GCM, including uploads and partial downloads. Start with an empty cache directory and keep the same key across restarts. Encrypted caches verify downloads before serving and support byte-range reads.
+- Set `ENABLE_INVENTORY=true` to serve a BUD-14 snapshot of finalized cache blobs at `/inventory`, with ETag revalidation and a configurable refresh interval.
+
 ## 0.9.0 - 2026-11-03
 
 - Serve `Range` and `HEAD` requests on cache misses while the blob downloads, so browser media playback no longer waits for the whole transfer (first range on a 20MB blob: 8.1s → 57ms).
