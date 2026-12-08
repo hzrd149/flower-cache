@@ -5,6 +5,9 @@ import { relaySet } from "applesauce-core/helpers";
 /** Cache directory path */
 export const CACHE_DIR = Bun.env.CACHE_DIR || "./cache";
 
+/** Directory for the SQLite cache metadata database and its sidecar files. */
+export const CACHE_METADATA_DIR = Bun.env.CACHE_METADATA_DIR || CACHE_DIR;
+
 /** Public BUD-14 inventory snapshots are opt-in. */
 export const ENABLE_INVENTORY = Bun.env.ENABLE_INVENTORY === "true";
 const inventoryRefreshSeconds = Number(Bun.env.INVENTORY_REFRESH_SECONDS ?? 300);

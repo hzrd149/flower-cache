@@ -30,7 +30,8 @@ in
       type = lib.types.str;
       default = "/var/lib/flower-cache";
       description = ''
-        Directory where cached blobs and the SQLite metadata database are stored.
+        Directory where cached blobs are stored. The SQLite metadata database is
+        also stored here unless `environment.CACHE_METADATA_DIR` is set.
         Defaults to the systemd {file}`StateDirectory` under
         {file}`/var/lib/flower-cache`.
       '';

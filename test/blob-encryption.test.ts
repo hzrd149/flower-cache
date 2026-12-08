@@ -5,6 +5,8 @@ import { join } from "node:path";
 
 test("encrypted storage: uploads, verified downloads, range reads and key checks", async () => {
   const directory = await mkdtemp(join(tmpdir(), "flower-encryption-"));
+  const blobDir = join(directory, "blobs");
+  const metadataDir = join(directory, "metadata");
   const content = "private blob contents\n".repeat(7000);
   const upstreamContent = content + "from upstream";
   const upstream = Bun.serve({
@@ -16,7 +18,8 @@ test("encrypted storage: uploads, verified downloads, range reads and key checks
   function start(secret?: string) {
     const env = {
       ...process.env,
-      CACHE_DIR: directory,
+      CACHE_DIR: blobDir,
+      CACHE_METADATA_DIR: metadataDir,
       CACHE_ENCRYPTION: "none",
       CACHE_ENCRYPTION_KEY: secret,
       PORT: "0",
@@ -42,6 +45,10 @@ test("encrypted storage: uploads, verified downloads, range reads and key checks
       address = log.match(/server running at (\S+)/)?.[1];
     }
     if (!address) throw new Error("Test cache failed to start");
+    expect(await Bun.file(join(metadataDir, ".cache-metadata.db")).exists()).toBe(
+      true,
+    );
+    expect(await readdir(blobDir)).toEqual([".flower-encryption-v1"]);
     const base = new URL(address);
     base.hostname = "127.0.0.1";
     for (const text of [content, upstreamContent]) {
@@ -62,10 +69,10 @@ test("encrypted storage: uploads, verified downloads, range reads and key checks
       expect(
         (await fetch(url, { method: "HEAD" })).headers.get("content-length"),
       ).toBe(String(text.length));
-      const filename = (await readdir(directory)).find((name) =>
+      const filename = (await readdir(blobDir)).find((name) =>
         name.startsWith(hash),
       )!;
-      const path = join(directory, filename);
+      const path = join(blobDir, filename);
       const bytes = Buffer.from(await Bun.file(path).arrayBuffer());
       expect(bytes.includes(Buffer.from("private blob contents"))).toBe(false);
       const range = { headers: { Range: "bytes=65530-65540" } };

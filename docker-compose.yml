@@ -9,6 +9,7 @@ services:
     volumes:
       - ./cache:/cache
     environment:
+      - CACHE_METADATA_DIR
       - CACHE_ENCRYPTION_KEY
       - CACHE_ENCRYPTION
       - REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-30000}

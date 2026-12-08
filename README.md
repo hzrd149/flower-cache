@@ -320,6 +320,7 @@ All configuration can be done via environment variables. You can also edit `src/
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
 | `PORT`                       | Server port number                                                                                                          | `24242`                                             |
 | `CACHE_DIR`                  | Cache directory path where blobs are stored                                                                                 | `./cache`                                           |
+| `CACHE_METADATA_DIR`         | Directory for `.cache-metadata.db` and its SQLite sidecar files                                                              | `CACHE_DIR`                                         |
 | `MAX_CACHE_SIZE`             | Maximum cache size (e.g., `10GB`, `500MB`, `1TB`). When exceeded, least-recently-used blobs are pruned.                     | (no limit)                                          |
 | `REQUEST_TIMEOUT`            | Upstream request timeout in milliseconds (per server attempt)                                                               | `10000` (10s)                                       |
 | `DOWNLOAD_BUDGET`            | Time budget for finding a server that has the blob, bounding worst-case miss cost (excludes the transfer itself)            | `30000` (30s)                                       |
@@ -341,6 +342,21 @@ All configuration can be done via environment variables. You can also edit `src/
 | `LOOKUP_RELAYS`              | Comma-separated list of Nostr relay URLs for author server lookup (BUD-03)                                                  | (empty)                                             |
 | `FALLBACK_SERVERS`           | Comma-separated list of Blossom server URLs to try as last resort (must include protocol: http:// or https://)              | (empty)                                             |
 | `ALLOWED_UPLOAD_IPS`         | Comma-separated list of allowed IP addresses and CIDR ranges for upload/delete endpoints (e.g., `192.168.0.0/24,127.0.0.1`) | `127.0.0.0/8,::1,::ffff:127.0.0.1` (localhost only) |
+
+### Storing the metadata database separately
+
+Set `CACHE_METADATA_DIR` to a writable directory separate from `CACHE_DIR`, for
+example `CACHE_METADATA_DIR=./cache-metadata`. This works with or without blob
+encryption. The database is plaintext unless the volume holding it is encrypted.
+
+For Docker Compose, set `CACHE_METADATA_DIR` to a container path such as
+`/cache-metadata` and add a persistent mount such as
+`./cache-metadata:/cache-metadata` to the service's `volumes` list.
+
+To keep existing metadata, stop flower-cache and move `.cache-metadata.db`
+and any accompanying `-wal` and `-shm` files into the new directory before
+restarting. If no database is present there, flower-cache rebuilds it from the
+blob files using their modification times in place of the original timestamps.
 
 ### Using Multiple Environment Variables
 

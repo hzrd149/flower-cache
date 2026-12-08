@@ -13,7 +13,7 @@ import {
   normalizeCacheExtension,
   parseCacheFilename,
 } from "./cache-file";
-import { CACHE_DIR, MAX_CACHE_SIZE } from "./config";
+import { CACHE_DIR, CACHE_METADATA_DIR, MAX_CACHE_SIZE } from "./config";
 import { blobWriter, checkStorageKey, encryptedStorage, plaintextSize } from "./blob-storage";
 
 interface CacheMetadataRow {
@@ -69,9 +69,9 @@ export async function ensureCacheDir(): Promise<void> {
 export async function initializeCache(): Promise<void> {
   await ensureCacheDir();
   await checkStorageKey(CACHE_DIR);
+  await mkdir(CACHE_METADATA_DIR, { recursive: true });
 
-  const dbPath = getMetadataDbPath();
-  const dbExists = await Bun.file(dbPath).exists();
+  const dbExists = await Bun.file(metadataDbPath).exists();
 
   try {
     const database = initDatabase();
@@ -122,13 +122,7 @@ export async function initializeCache(): Promise<void> {
   }
 }
 
-/**
- * Get the metadata database path
- */
-function getMetadataDbPath(): string {
-  return `${CACHE_DIR}/.cache-metadata.db`;
-}
-
+const metadataDbPath = join(CACHE_METADATA_DIR, ".cache-metadata.db");
 let db: Database | null = null;
 let dbInitialized = false;
 let metadataRebuildRequired = false;
@@ -138,7 +132,7 @@ function initDatabase(): Database {
     return db;
   }
 
-  db = new Database(getMetadataDbPath());
+  db = new Database(metadataDbPath);
   db.exec("PRAGMA journal_mode=WAL");
 
   db.exec(`
