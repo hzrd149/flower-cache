@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 - 2026-12-08
+
+- Set `CACHE_METADATA_DIR` to store the SQLite metadata database separately from cached blobs. If unset, the database stays in `CACHE_DIR`.
+
 ## 0.10.0 - 2026-12-08
 
 - Set `CACHE_ENCRYPTION_KEY` to encrypt blob contents at rest with AES-256-GCM, including uploads and partial downloads. Start with an empty cache directory and keep the same key across restarts. Encrypted caches verify downloads before serving and support byte-range reads.
