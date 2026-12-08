@@ -33,7 +33,12 @@ export interface DownloadProgressMessage {
   written: number;
 }
 
-export interface DownloadCompleteMessage {
+export interface VerifiedCacheFile {
+  tempPath: string;
+  finalPath: string;
+}
+
+export type DownloadCompleteMessage = {
   type: "download:complete";
   jobId: string;
   sha256: string;
@@ -42,8 +47,10 @@ export interface DownloadCompleteMessage {
    * False when the transfer was already being streamed to a client by the time
    * the hash came out wrong. The bytes were served; nothing was cached.
    */
-  verified: boolean;
-}
+} & (
+  | { verified: true; file: VerifiedCacheFile }
+  | { verified: false }
+);
 
 export interface DownloadNotFoundMessage {
   type: "download:notFound";

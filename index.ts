@@ -4,6 +4,7 @@ import {
   CACHE_DIR,
   DOWNLOAD_WORKERS,
   REQUEST_IDLE_TIMEOUT,
+  ENABLE_INVENTORY,
 } from "./src/config";
 import { parseRequest } from "./src/parser";
 import { handleBlobRequest } from "./src/handler";
@@ -15,6 +16,7 @@ import {
   createErrorResponse,
 } from "./src/response";
 import { initializeCache } from "./src/cache";
+import { handleInventoryRequest, startInventory } from "./src/inventory";
 import { generateStatsPage } from "./src/stats";
 import {
   initializeDownloadWorkerPool,
@@ -30,6 +32,10 @@ const server = Bun.serve({
   idleTimeout: REQUEST_IDLE_TIMEOUT,
   async fetch(req): Promise<Response> {
     const url = new URL(req.url);
+
+    if (ENABLE_INVENTORY && url.pathname === "/inventory") {
+      return handleInventoryRequest(req);
+    }
 
     // Handle OPTIONS requests for CORS preflight
     if (req.method === "OPTIONS") {
@@ -162,6 +168,8 @@ const server = Bun.serve({
   },
 });
 
+const stopInventory = ENABLE_INVENTORY ? startInventory() : undefined;
+
 console.log(`Blossom proxy server running at ${server.url}`);
 console.log(`Cache directory: ${CACHE_DIR}`);
 console.log(`Download workers: ${DOWNLOAD_WORKERS}`);
@@ -172,6 +180,7 @@ const shutdown = async (signal: string) => {
 
   // Stop accepting new connections
   server.stop();
+  stopInventory?.();
 
   await terminateDownloadWorkerPool();
 

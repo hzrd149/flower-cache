@@ -115,6 +115,22 @@ curl "http://localhost:24242/b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab
 curl "http://localhost:24242/b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553.pdf?as=ec4425ff5e9446080d2f70440188e3ca5d6da8713db7bdeef73d0ed54d9093f0"
 ```
 
+### GET /inventory
+
+Set `ENABLE_INVENTORY=true` to publish a binary [BUD-14 inventory snapshot](https://github.com/hzrd149/blossom/pull/120).
+It covers finalized blobs in the local cache. Use a cache directory managed
+exclusively by this Flower Cache process.
+
+`INVENTORY_REFRESH_SECONDS` sets the refresh cadence and HTTP cache lifetime
+(default 300 seconds). `OPTIONS /inventory` advertises support, and clients can
+send the snapshot's ETag in `If-None-Match` to revalidate it. Before the first
+successful build, `GET /inventory` returns `503`. An empty cache returns a valid
+binary filter.
+
+Anyone can download the filter and test candidate hashes offline. A match is
+probabilistic, and the snapshot can lag uploads and removals. Use
+`HEAD /<sha256>` to check current availability.
+
 ### HEAD /<sha256>[.ext][?as=<pubkey>&xs=<server>]
 
 Check if a blob exists without downloading it.

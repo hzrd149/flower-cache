@@ -5,6 +5,16 @@ import { relaySet } from "applesauce-core/helpers";
 /** Cache directory path */
 export const CACHE_DIR = Bun.env.CACHE_DIR || "./cache";
 
+/** Public BUD-14 inventory snapshots are opt-in. */
+export const ENABLE_INVENTORY = Bun.env.ENABLE_INVENTORY === "true";
+const inventoryRefreshSeconds = Number(Bun.env.INVENTORY_REFRESH_SECONDS ?? 300);
+export const INVENTORY_REFRESH_SECONDS =
+  Number.isInteger(inventoryRefreshSeconds) &&
+  inventoryRefreshSeconds >= 1 &&
+  inventoryRefreshSeconds <= 2_147_483
+    ? inventoryRefreshSeconds
+    : 300;
+
 /** Server port */
 export const PORT = Bun.env.PORT ? parseInt(Bun.env.PORT, 10) : 24242;
 

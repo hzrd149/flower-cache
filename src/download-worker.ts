@@ -1,4 +1,4 @@
-import { mkdir, rename } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   CACHE_DIR,
@@ -27,6 +27,7 @@ import type {
   DownloadProgressMessage,
   WorkerRequestMessage,
   WorkerResponseMessage,
+  VerifiedCacheFile,
 } from "./worker-protocol";
 
 /** Bytes buffered in the file sink before forcing a flush, bounding memory use
@@ -53,10 +54,10 @@ function getTempCachePath(sha256: string): string {
   return `${CACHE_DIR}/.${sha256}.${randomUUID()}.part`;
 }
 
-interface TransferResult {
-  size: number;
-  verified: boolean;
-}
+type TransferResult = { size: number } & (
+  | { verified: true; file: VerifiedCacheFile }
+  | { verified: false }
+);
 
 /**
  * How a transfer may turn into a stream.
@@ -196,8 +197,7 @@ async function writeValidatedBlobToCache(
       throw new HashMismatchError();
     }
 
-    await rename(tempPath, finalPath);
-    return { size, verified: true };
+    return { size, verified: true, file: { tempPath, finalPath } };
   } catch (error) {
     try {
       writer.end();
@@ -324,7 +324,7 @@ async function runDownload(job: DownloadJob): Promise<WorkerResponseMessage> {
         };
       }
 
-      const { size, verified } = await writeValidatedBlobToCache(
+      const transfer = await writeValidatedBlobToCache(
         job.jobId,
         job.sha256,
         extension,
@@ -333,6 +333,7 @@ async function runDownload(job: DownloadJob): Promise<WorkerResponseMessage> {
         gate,
       );
 
+      const { size, verified } = transfer;
       if (verified) {
         logDownload(
           job.sha256,
@@ -349,8 +350,7 @@ async function runDownload(job: DownloadJob): Promise<WorkerResponseMessage> {
         type: "download:complete",
         jobId: job.jobId,
         sha256: job.sha256,
-        size,
-        verified,
+        ...transfer,
       };
     } catch (error) {
       const message =

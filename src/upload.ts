@@ -5,6 +5,7 @@ import {
   findCacheEntry,
   writeCacheWithMetadata,
   getUploadTimestampFromDb,
+  commitCacheFile,
 } from "./cache";
 import {
   createErrorResponse,
@@ -22,7 +23,7 @@ import { clearMissing } from "./negative-cache";
 import { validateAllowedIP } from "./security";
 import { isHexKey } from "applesauce-core/helpers";
 import { randomUUID } from "node:crypto";
-import { rename, unlink } from "node:fs/promises";
+import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { CACHE_DIR, REQUEST_TIMEOUT } from "./config";
 import { resolveCandidateServers } from "./servers";
@@ -311,7 +312,7 @@ async function storeTempBlob(
 
   const normalizedExt = normalizeCacheExtension(extension);
   const finalCachePath = buildCachePath(temp.computedHash, normalizedExt);
-  await rename(temp.tempPath, finalCachePath);
+  commitCacheFile(temp.tempPath, finalCachePath);
 
   const uploadedTimestamp = Math.floor(Date.now() / 1000);
   await writeCacheWithMetadata(

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { pruneCacheIfNeeded, updateAccessTime } from "./cache";
+import { unlink } from "node:fs/promises";
+import { commitCacheFile, pruneCacheIfNeeded, updateAccessTime } from "./cache";
 import {
   DOWNLOAD_JOB_TIMEOUT,
   DOWNLOAD_QUEUE_TIMEOUT,
@@ -465,6 +466,9 @@ export class DownloadWorkerPool {
     // Everything below is terminal: the worker is done and can take more work.
     if (!tracked) {
       // Late reply for a job that already timed out, or an unknown job id.
+      if (message.type === "download:complete" && message.verified) {
+        void unlink(message.file.tempPath).catch(() => {});
+      }
       this.recycleWorker(worker);
       return;
     }
@@ -476,6 +480,17 @@ export class DownloadWorkerPool {
       // touch — but the bytes did go out, which the caller learns from
       // `verified`.
       if (message.verified) {
+        const { tempPath, finalPath } = message.file;
+        try {
+          commitCacheFile(tempPath, finalPath);
+        } catch (cause) {
+          void unlink(tempPath).catch(() => {});
+          const error = cause instanceof Error ? cause : new Error(String(cause));
+          this.failStream(tracked, error);
+          this.finish(tracked);
+          this.settle(tracked, () => tracked.reject(error));
+          return;
+        }
         await updateAccessTime(message.sha256, message.size);
         void pruneCacheIfNeeded();
       }

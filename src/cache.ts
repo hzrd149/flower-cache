@@ -1,5 +1,7 @@
 // Cache management functions
 
+import { randomUUID } from "node:crypto";
+import { readdirSync, renameSync, unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { unlink, mkdir, readdir, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -25,6 +27,27 @@ export interface CacheEntry {
   extension: string;
   filename: string;
   filePath: string;
+}
+
+/**
+ * Capture the finalized public cache at one cutoff. All live changes to final
+ * filenames run synchronously on the main thread. Workers only write temp files.
+ * The cache directory must be managed by this server process.
+ */
+export function captureCacheInventory(): { snapshotAt: number; hashes: string[] } {
+  const entries = readdirSync(CACHE_DIR, { withFileTypes: true });
+  const snapshotAt = Math.floor(Date.now() / 1000);
+  const hashes = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const parsed = parseCacheFilename(entry.name);
+    if (parsed) hashes.add(parsed.sha256);
+  }
+  return { snapshotAt, hashes: [...hashes] };
+}
+
+export function commitCacheFile(tempPath: string, finalPath: string): void {
+  renameSync(tempPath, finalPath);
 }
 
 /**
@@ -550,7 +573,7 @@ export async function pruneCache(): Promise<number> {
       const entry = await findCacheEntry(row.sha256);
       try {
         if (entry) {
-          await Bun.file(entry.filePath).delete();
+          unlinkSync(entry.filePath);
         }
 
         const deleteStmt = database.prepare(
@@ -614,7 +637,14 @@ export async function writeCache(
   const normalizedSha = sha256.toLowerCase();
   const normalizedExtension = normalizeCacheExtension(extension);
   const cachePath = buildCachePath(normalizedSha, normalizedExtension);
-  await Bun.write(cachePath, data);
+  const tempPath = join(CACHE_DIR, `.write-${randomUUID()}`);
+  try {
+    await Bun.write(tempPath, data);
+    commitCacheFile(tempPath, cachePath);
+  } catch (error) {
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
 
   const file = Bun.file(cachePath);
   const stats = await file.stat();
@@ -700,7 +730,7 @@ export async function deleteBlobFromCache(sha256: string): Promise<boolean> {
   try {
     const entry = await findCacheEntry(normalizedSha);
     if (entry) {
-      await Bun.file(entry.filePath).delete();
+      unlinkSync(entry.filePath);
       fileDeleted = true;
     }
   } catch (error) {
